@@ -8,7 +8,14 @@
     "dev": "mastra dev",
     "build": "mastra build",
     "start": "mastra start",
-    "import:supabase": "tsx scripts/import-csvs-to-supabase.ts"
+    "import:supabase": "tsx scripts/import-csvs-to-supabase.ts",
+    "model:metadata:scaffold": "node scripts/scaffold-movie-metadata.mjs",
+    "model:metadata:missing": "node scripts/list-missing-movie-metadata.mjs",
+    "model:metadata:upsert": "node scripts/upsert-movie-metadata.mjs",
+    "model:train": ". .venv/bin/activate && python3 modeling/train_forecast_model.py",
+    "model:predict": ". .venv/bin/activate && python3 modeling/predict_final_domestic.py",
+    "test:python": ". .venv/bin/activate && python3 -m unittest discover -s modeling/tests -p 'test_*.py'",
+    "test:consistency": "tsx scripts/check-forecast-wrapper-consistency.ts"
   },
   "keywords": [],
   "author": "",

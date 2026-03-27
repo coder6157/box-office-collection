@@ -8,3 +8,7 @@ dist
 *.db-*
 .netlify
 .vercel
+.venv
+__pycache__
+*.pyc
+modeling/artifacts
