@@ -1,0 +1,32 @@
+{
+  "movie_name": "Fixture Movie",
+  "distributor": "Test Studio",
+  "movie_url": "fixture://movie",
+  "reference_year": 2025,
+  "daily_rows": [
+    {
+      "date": "Apr 4",
+      "dow": "Friday",
+      "daily_gross": "$10,000",
+      "pct_yesterday": "-",
+      "pct_last_week": "-",
+      "theatres": "500"
+    },
+    {
+      "date": "Apr 5",
+      "dow": "Saturday",
+      "daily_gross": "$12,000",
+      "pct_yesterday": "+20%",
+      "pct_last_week": "-",
+      "theatres": "500"
+    },
+    {
+      "date": "Apr 6",
+      "dow": "Sunday",
+      "daily_gross": "$9,000",
+      "pct_yesterday": "-25%",
+      "pct_last_week": "-",
+      "theatres": "500"
+    }
+  ]
+}
