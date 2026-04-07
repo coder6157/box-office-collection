@@ -6,6 +6,7 @@ import re
 import shutil
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit, urlunsplit
@@ -125,6 +126,19 @@ MONTH_TO_NUMBER = {
     "Dec": 12,
 }
 
+COMP_NUMERIC_DISTANCE_FEATURES: tuple[tuple[str, float, str], ...] = (
+    ("opening_weekend_total", 1.5, "log"),
+    ("current_theatres", 1.0, "log"),
+    ("current_gross_per_theatre", 0.9, "log"),
+    ("fri_to_sat_ratio", 0.8, "linear"),
+    ("sat_to_sun_ratio", 0.8, "linear"),
+    ("sun_to_monday_ratio", 1.0, "linear"),
+    ("weekday_hold_ratio", 0.9, "linear"),
+    ("weekend_to_weekend_ratio", 1.1, "linear"),
+)
+
+COMP_TOP_K = 5
+
 
 @dataclass(frozen=True)
 class ForecastResult:
@@ -133,15 +147,40 @@ class ForecastResult:
     current_cumulative_domestic: float
     observed_day: int
     model_version: str
+    comp_forecast_final_domestic: float | None = None
+    comp_low_forecast_final_domestic: float | None = None
+    comp_high_forecast_final_domestic: float | None = None
+    comp_weighted_multiplier: float | None = None
+    similar_movies: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "predicted_final_domestic": round(self.predicted_final_domestic, 2),
             "predicted_remaining_gross": round(self.predicted_remaining_gross, 2),
             "current_cumulative_domestic": round(self.current_cumulative_domestic, 2),
             "observed_day": self.observed_day,
             "model_version": self.model_version,
         }
+        if self.comp_forecast_final_domestic is not None:
+            payload["comp_forecast_final_domestic"] = round(self.comp_forecast_final_domestic, 2)
+        if self.comp_low_forecast_final_domestic is not None:
+            payload["comp_low_forecast_final_domestic"] = round(self.comp_low_forecast_final_domestic, 2)
+        if self.comp_high_forecast_final_domestic is not None:
+            payload["comp_high_forecast_final_domestic"] = round(self.comp_high_forecast_final_domestic, 2)
+        if self.comp_weighted_multiplier is not None:
+            payload["comp_weighted_multiplier"] = round(self.comp_weighted_multiplier, 4)
+        payload["similar_movies"] = [
+            {
+                **movie,
+                "similarity_score": round(float(movie["similarity_score"]), 4),
+                "candidate_cumulative_domestic": round(float(movie["candidate_cumulative_domestic"]), 2),
+                "candidate_final_domestic": round(float(movie["candidate_final_domestic"]), 2),
+                "candidate_multiplier": round(float(movie["candidate_multiplier"]), 4),
+                "weight": round(float(movie["weight"]), 4),
+            }
+            for movie in self.similar_movies
+        ]
+        return payload
 
 
 def parse_currency(value: Any) -> float:
@@ -258,6 +297,35 @@ def safe_mean(series: pd.Series) -> float:
     return float(value) if pd.notna(value) else 0.0
 
 
+def weekend_totals(history: pd.DataFrame) -> list[float]:
+    totals: list[float] = []
+    running_total = 0.0
+    active = False
+    for _, row in history.sort_values("observed_date").iterrows():
+        dow = str(row["dow"])
+        if dow in {"Friday", "Saturday", "Sunday"}:
+            running_total += float(row["daily_gross_value"])
+            active = True
+            if dow == "Sunday":
+                totals.append(running_total)
+                running_total = 0.0
+                active = False
+        elif active:
+            totals.append(running_total)
+            running_total = 0.0
+            active = False
+    if active:
+        totals.append(running_total)
+    return totals
+
+
+def first_gross_for_dow(history: pd.DataFrame, dow: str) -> float | None:
+    matches = history[history["dow"] == dow]
+    if matches.empty:
+        return None
+    return float(matches.iloc[0]["daily_gross_value"])
+
+
 def is_weekend(dow: str) -> int:
     return int(dow in {"Friday", "Saturday", "Sunday"})
 
@@ -335,6 +403,94 @@ def school_break_proxy(release_date: date) -> int:
     winter_break = date(release_date.year, 12, 15) <= release_date <= date(release_date.year + 1, 1, 7)
     thanksgiving_break = is_thanksgiving_window(release_date) == 1
     return int(summer_break or winter_break or thanksgiving_break)
+
+
+def broad_genre_bucket(primary: Any, secondary: Any) -> str:
+    text = f"{primary or ''} {secondary or ''}".strip().lower()
+    if not text or "unknown" in text:
+        return "UNKNOWN"
+    if "animation" in text:
+        return "ANIMATION"
+    if "horror" in text or "thriller" in text:
+        return "HORROR_THRILLER"
+    if "science fiction" in text or "sci" in text or "fantasy" in text:
+        return "SCI_FI_FANTASY"
+    if "action" in text or "adventure" in text:
+        return "ACTION_ADVENTURE"
+    if "comedy" in text:
+        return "COMEDY"
+    if "drama" in text or "biography" in text or "musical" in text:
+        return "DRAMA_PRESTIGE"
+    return "OTHER"
+
+
+def family_adult_bucket(row: pd.Series | dict[str, Any]) -> str:
+    is_family = float(row.get("is_family", 0.0))
+    is_animation = float(row.get("is_animation", 0.0))
+    return "FAMILY" if (is_family >= 0.5 or is_animation >= 0.5) else "ADULT"
+
+
+def release_corridor_bucket(row: pd.Series | dict[str, Any]) -> str:
+    if int(row.get("is_thanksgiving_window", 0)) == 1:
+        return "THANKSGIVING"
+    if int(row.get("is_christmas_corridor", 0)) == 1:
+        return "CHRISTMAS"
+    if int(row.get("is_summer_release", 0)) == 1:
+        return "SUMMER"
+    return "STANDARD"
+
+
+def opening_scale_band(row: pd.Series | dict[str, Any]) -> str:
+    opening_scale = float(row.get("opening_weekend_total", 0.0) or row.get("opening_day_gross", 0.0))
+    if opening_scale < 1_000_000:
+        return "MICRO"
+    if opening_scale < 10_000_000:
+        return "PLATFORM"
+    if opening_scale < 25_000_000:
+        return "MID"
+    if opening_scale < 50_000_000:
+        return "WIDE"
+    return "EVENT"
+
+
+def distributor_bucket(distributor: Any) -> str:
+    text = str(distributor or "").strip().lower()
+    if not text or text == "unknown":
+        return "UNKNOWN"
+    major_tokens = [
+        "disney",
+        "universal",
+        "warner",
+        "paramount",
+        "sony",
+        "amazon mgm",
+        "20th century",
+        "lionsgate",
+    ]
+    specialty_tokens = [
+        "a24",
+        "neon",
+        "searchlight",
+        "focus",
+        "sony pictures classics",
+        "bleecker",
+    ]
+    if any(token in text for token in major_tokens):
+        return "MAJOR"
+    if any(token in text for token in specialty_tokens):
+        return "SPECIALTY"
+    return "INDEPENDENT"
+
+
+def theatre_band(value: Any) -> str:
+    theatres = float(value or 0.0)
+    if theatres < 500:
+        return "LIMITED"
+    if theatres < 2000:
+        return "PLATFORM"
+    if theatres < 3500:
+        return "WIDE"
+    return "SATURATION"
 
 
 def load_master_frame(csv_path: Path, dataset_year: int) -> pd.DataFrame:
@@ -438,6 +594,22 @@ def build_feature_row(history_frame: pd.DataFrame, dataset_year: int) -> dict[st
     current_gross = float(grosses.iloc[-1])
     opening_day_gross = float(grosses.iloc[0])
     previous_day_gross = float(grosses.iloc[-2]) if observed_day >= 2 else opening_day_gross
+    friday_gross = first_gross_for_dow(history, "Friday")
+    saturday_gross = first_gross_for_dow(history, "Saturday")
+    sunday_gross = first_gross_for_dow(history, "Sunday")
+    monday_gross = first_gross_for_dow(history, "Monday")
+    opening_weekend = history[history["dow"].isin(["Friday", "Saturday", "Sunday"])].head(3)
+    opening_weekend_total = float(opening_weekend["daily_gross_value"].sum()) if not opening_weekend.empty else 0.0
+    weekday_grosses = grosses[~weekend_mask]
+    weekday_avg = safe_mean(weekday_grosses) if not weekday_grosses.empty else current_gross
+    weekend_history_totals = weekend_totals(history)
+    opening_weekend_avg = safe_ratio(opening_weekend_total, float(len(opening_weekend)), current_gross)
+    weekday_hold_ratio = safe_ratio(weekday_avg, opening_weekend_avg, 1.0)
+    weekend_to_weekend_ratio = (
+        safe_ratio(weekend_history_totals[-1], weekend_history_totals[0], 1.0)
+        if weekend_history_totals
+        else 1.0
+    )
 
     recent_3 = grosses.tail(min(3, observed_day))
     recent_7 = grosses.tail(min(7, observed_day))
@@ -482,6 +654,14 @@ def build_feature_row(history_frame: pd.DataFrame, dataset_year: int) -> dict[st
         "recent_7_over_prev_7": safe_ratio(float(recent_7.mean()), float(previous_7.mean()), 1.0),
         "current_vs_opening_day": safe_ratio(current_gross, opening_day_gross, 1.0),
         "current_vs_prev_day": safe_ratio(current_gross, previous_day_gross, 1.0),
+        "opening_weekend_total": opening_weekend_total,
+        "fri_to_sat_ratio": safe_ratio(saturday_gross or opening_day_gross, friday_gross or opening_day_gross, 1.0),
+        "sat_to_sun_ratio": safe_ratio(sunday_gross or current_gross, saturday_gross or current_gross, 1.0),
+        "sun_to_monday_ratio": safe_ratio(monday_gross or current_gross, sunday_gross or current_gross, 1.0),
+        "weekday_avg_so_far": weekday_avg,
+        "weekday_hold_ratio": weekday_hold_ratio,
+        "weekend_to_weekend_ratio": weekend_to_weekend_ratio,
+        "weekend_to_weekday_ratio": safe_ratio(opening_weekend_avg, weekday_avg, 1.0),
         "max_daily_gross_so_far": float(grosses.max()),
         "min_daily_gross_so_far": float(grosses.min()),
         "std_daily_gross_so_far": float(grosses.std(ddof=0)) if observed_day > 1 else 0.0,
@@ -614,6 +794,33 @@ def build_training_frames() -> dict[int, pd.DataFrame]:
     return frames
 
 
+@lru_cache(maxsize=1)
+def load_comp_reference_frame() -> pd.DataFrame:
+    metadata_frame = load_metadata_frame()
+    master_frame = load_master_frame(MOVIES_CSV_BY_YEAR[2025], 2025).merge(
+        metadata_frame,
+        on="movie_url",
+        how="left",
+    )
+    for numeric_column in ["is_animation", "is_family", "is_franchise", "runtime_minutes", "sequel_number"]:
+        master_frame[numeric_column] = master_frame[numeric_column].fillna(0.0)
+    for categorical_column in ["genre_primary", "genre_secondary", "mpaa_rating"]:
+        master_frame[categorical_column] = master_frame[categorical_column].fillna("UNKNOWN").replace("", "UNKNOWN")
+    daily_frame = load_daily_frame(DAILY_CSV_BY_YEAR[2025], 2025)
+    return build_rolling_examples(master_frame, daily_frame, 2025)
+
+
+@lru_cache(maxsize=1)
+def load_metadata_lookup() -> dict[str, dict[str, Any]]:
+    frame = load_metadata_frame()
+    if frame.empty:
+        return {}
+    return {
+        str(row["movie_url"]): row.to_dict()
+        for _, row in frame.iterrows()
+    }
+
+
 def split_movies_chronologically(rolling_frame: pd.DataFrame) -> tuple[set[str], set[str]]:
     first_seen = (
         rolling_frame.groupby("movie_url", as_index=False)
@@ -644,6 +851,196 @@ def filter_predictions_by_min_final_domestic(
     if min_final_domestic <= 0:
         return predictions.copy()
     return predictions[predictions["final_domestic_gross"] >= float(min_final_domestic)].copy()
+
+
+def numeric_distance(left: float, right: float, mode: str) -> float:
+    if mode == "log":
+        return abs(math.log1p(max(left, 0.0)) - math.log1p(max(right, 0.0)))
+    return abs(left - right)
+
+
+def categorical_penalty(left: Any, right: Any, penalty: float) -> float:
+    left_text = str(left or "").strip()
+    right_text = str(right or "").strip()
+    if not left_text or not right_text or "UNKNOWN" in {left_text, right_text}:
+        return 0.0
+    return 0.0 if left_text == right_text else penalty
+
+
+def stage_one_comp_filter(
+    query_row: dict[str, Any],
+    reference_frame: pd.DataFrame,
+    query_movie_url: str,
+    top_k: int,
+) -> pd.DataFrame:
+    canonical_query_movie_url = canonical_movie_url(query_movie_url)
+    candidate_frame = reference_frame[
+        (reference_frame["movie_url"] != canonical_query_movie_url)
+        & (reference_frame["day_bucket"] == bucket_for_day(int(query_row["observed_day"])))
+    ].copy()
+
+    if candidate_frame.empty:
+        return candidate_frame
+
+    query_corridor_bucket = release_corridor_bucket(query_row)
+    query_scale_band = opening_scale_band(query_row)
+    query_distributor_bucket = distributor_bucket(query_row.get("distributor"))
+    query_theatre_band = theatre_band(query_row.get("current_theatres", 0.0))
+
+    candidate_frame["corridor_bucket"] = candidate_frame.apply(release_corridor_bucket, axis=1)
+    candidate_frame["scale_band"] = candidate_frame.apply(opening_scale_band, axis=1)
+    candidate_frame["distributor_bucket"] = candidate_frame["distributor"].map(distributor_bucket)
+    candidate_frame["theatre_band"] = candidate_frame["current_theatres"].map(theatre_band)
+
+    strict_filtered = candidate_frame[
+        (candidate_frame["corridor_bucket"] == query_corridor_bucket)
+        & (candidate_frame["scale_band"] == query_scale_band)
+        & (candidate_frame["distributor_bucket"] == query_distributor_bucket)
+        & (candidate_frame["theatre_band"] == query_theatre_band)
+    ].copy()
+
+    if len(strict_filtered) >= top_k:
+        return strict_filtered
+
+    relaxed_filtered = candidate_frame[
+        (candidate_frame["corridor_bucket"] == query_corridor_bucket)
+        & (candidate_frame["scale_band"] == query_scale_band)
+        & (candidate_frame["theatre_band"] == query_theatre_band)
+    ].copy()
+
+    if len(relaxed_filtered) >= top_k:
+        return relaxed_filtered
+
+    broad_filtered = candidate_frame[
+        (candidate_frame["corridor_bucket"] == query_corridor_bucket)
+        & (candidate_frame["scale_band"] == query_scale_band)
+    ].copy()
+    if len(broad_filtered) >= top_k:
+        return broad_filtered
+
+    if not relaxed_filtered.empty:
+        return relaxed_filtered
+    if not broad_filtered.empty:
+        return broad_filtered
+    return candidate_frame[candidate_frame["scale_band"] == query_scale_band].copy()
+
+
+def similarity_distance(query_row: dict[str, Any], candidate_row: pd.Series) -> float:
+    distance = 0.0
+    for column, weight, mode in COMP_NUMERIC_DISTANCE_FEATURES:
+        distance += weight * numeric_distance(float(query_row.get(column, 0.0)), float(candidate_row[column]), mode)
+    distance += 0.2 * abs(int(query_row.get("observed_day", 0)) - int(candidate_row["observed_day"]))
+    return distance
+
+
+def build_comp_reasons(query_row: dict[str, Any], candidate_row: pd.Series) -> list[str]:
+    reasons: list[str] = []
+
+    if release_corridor_bucket(candidate_row) == release_corridor_bucket(query_row):
+        reasons.append("same release corridor")
+    if opening_scale_band(candidate_row) == opening_scale_band(query_row):
+        reasons.append("same opening scale band")
+    if distributor_bucket(candidate_row.get("distributor")) == distributor_bucket(query_row.get("distributor")):
+        reasons.append("same distributor band")
+    if theatre_band(candidate_row.get("current_theatres")) == theatre_band(query_row.get("current_theatres")):
+        reasons.append("same theatre band")
+
+    opening_gap = numeric_distance(
+        float(query_row.get("opening_weekend_total", 0.0)),
+        float(candidate_row.get("opening_weekend_total", 0.0)),
+        "log",
+    )
+    if opening_gap < 0.2:
+        reasons.append("opening weekend close")
+
+    theatre_gap = numeric_distance(
+        float(query_row.get("current_theatres", 0.0)),
+        float(candidate_row.get("current_theatres", 0.0)),
+        "log",
+    )
+    if theatre_gap < 0.2:
+        reasons.append("screen count close")
+
+    gpt_gap = numeric_distance(
+        float(query_row.get("current_gross_per_theatre", 0.0)),
+        float(candidate_row.get("current_gross_per_theatre", 0.0)),
+        "log",
+    )
+    if gpt_gap < 0.25:
+        reasons.append("gross per theatre close")
+
+    weekend_shape_close = (
+        abs(float(query_row.get("fri_to_sat_ratio", 1.0)) - float(candidate_row.get("fri_to_sat_ratio", 1.0))) < 0.15
+        and abs(float(query_row.get("sat_to_sun_ratio", 1.0)) - float(candidate_row.get("sat_to_sun_ratio", 1.0))) < 0.15
+    )
+    if weekend_shape_close:
+        reasons.append("similar weekend shape")
+
+    if abs(float(query_row.get("sun_to_monday_ratio", 1.0)) - float(candidate_row.get("sun_to_monday_ratio", 1.0))) < 0.15:
+        reasons.append("similar Sunday-to-Monday hold")
+
+    if abs(float(query_row.get("weekday_hold_ratio", 1.0)) - float(candidate_row.get("weekday_hold_ratio", 1.0))) < 0.15:
+        reasons.append("similar weekday hold")
+
+    if abs(float(query_row.get("weekend_to_weekend_ratio", 1.0)) - float(candidate_row.get("weekend_to_weekend_ratio", 1.0))) < 0.2:
+        reasons.append("similar weekend-to-weekend hold")
+
+    return reasons
+
+
+def find_similar_movie_comps(
+    query_feature_row: dict[str, Any],
+    reference_frame: pd.DataFrame,
+    query_movie_url: str,
+    top_k: int = COMP_TOP_K,
+) -> tuple[float | None, float | None, float | None, tuple[dict[str, Any], ...]]:
+    candidate_frame = stage_one_comp_filter(query_feature_row, reference_frame, query_movie_url, top_k)
+    if candidate_frame.empty:
+        return None, None, None, ()
+
+    candidate_frame["similarity_distance"] = candidate_frame.apply(
+        lambda row: similarity_distance(query_feature_row, row),
+        axis=1,
+    )
+    candidate_frame["similarity_score"] = candidate_frame["similarity_distance"].map(lambda value: math.exp(-value))
+    candidate_frame["candidate_multiplier"] = candidate_frame["final_domestic_gross"] / candidate_frame["current_cumulative_domestic"].clip(lower=1.0)
+    top_candidates = candidate_frame.sort_values(
+        ["similarity_distance", "movie_name", "observed_day"],
+        ascending=[True, True, True],
+    ).drop_duplicates(subset=["movie_url"], keep="first").head(top_k)
+
+    total_score = float(top_candidates["similarity_score"].sum())
+    if total_score <= 0:
+        return None, None, None, ()
+
+    similar_movies: list[dict[str, Any]] = []
+    weighted_multiplier = 0.0
+    for _, candidate in top_candidates.iterrows():
+        weight = float(candidate["similarity_score"]) / total_score
+        multiplier = float(candidate["candidate_multiplier"])
+        weighted_multiplier += multiplier * weight
+        similar_movies.append(
+            {
+                "movie_name": str(candidate["movie_name"]),
+                "movie_url": str(candidate["movie_url"]),
+                "observed_day": int(candidate["observed_day"]),
+                "similarity_score": float(candidate["similarity_score"]),
+                "candidate_cumulative_domestic": float(candidate["current_cumulative_domestic"]),
+                "candidate_final_domestic": float(candidate["final_domestic_gross"]),
+                "candidate_multiplier": multiplier,
+                "weight": weight,
+                "corridor_bucket": str(candidate.get("corridor_bucket", "UNKNOWN")),
+                "scale_band": str(candidate.get("scale_band", "UNKNOWN")),
+                "distributor_bucket": str(candidate.get("distributor_bucket", "UNKNOWN")),
+                "theatre_band": str(candidate.get("theatre_band", "UNKNOWN")),
+                "why_similar": build_comp_reasons(query_feature_row, candidate),
+            }
+        )
+
+    low_multiplier = float(top_candidates["candidate_multiplier"].min()) if not top_candidates.empty else None
+    high_multiplier = float(top_candidates["candidate_multiplier"].max()) if not top_candidates.empty else None
+
+    return weighted_multiplier, low_multiplier, high_multiplier, tuple(similar_movies)
 
 
 def apply_model(model: CatBoostRegressor, rolling_frame: pd.DataFrame) -> pd.DataFrame:
@@ -832,6 +1229,8 @@ def frame_from_inference_payload(payload: dict[str, Any]) -> pd.DataFrame:
         raise ValueError("Payload must include a non-empty daily_rows array")
 
     reference_year = int(payload.get("reference_year", datetime.now().year))
+    canonical_url = canonical_movie_url(payload.get("movie_url", "UNKNOWN"))
+    metadata_row = load_metadata_lookup().get(canonical_url, {})
     frame = pd.DataFrame(daily_rows)
     required_columns = {
         "date",
@@ -846,16 +1245,16 @@ def frame_from_inference_payload(payload: dict[str, Any]) -> pd.DataFrame:
         raise ValueError(f"daily_rows missing columns: {', '.join(sorted(missing_columns))}")
 
     frame["movie_name"] = payload.get("movie_name", "UNKNOWN")
-    frame["movie_url"] = canonical_movie_url(payload.get("movie_url", "UNKNOWN"))
+    frame["movie_url"] = canonical_url
     frame["distributor"] = payload.get("distributor", "UNKNOWN")
-    frame["is_animation"] = float(payload.get("is_animation", 0.0))
-    frame["is_family"] = float(payload.get("is_family", 0.0))
-    frame["is_franchise"] = float(payload.get("is_franchise", 0.0))
-    frame["runtime_minutes"] = float(payload.get("runtime_minutes", 0.0))
-    frame["sequel_number"] = float(payload.get("sequel_number", 0.0))
-    frame["genre_primary"] = payload.get("genre_primary", "UNKNOWN") or "UNKNOWN"
-    frame["genre_secondary"] = payload.get("genre_secondary", "UNKNOWN") or "UNKNOWN"
-    frame["mpaa_rating"] = payload.get("mpaa_rating", "UNKNOWN") or "UNKNOWN"
+    frame["is_animation"] = float(payload.get("is_animation", metadata_row.get("is_animation", 0.0)))
+    frame["is_family"] = float(payload.get("is_family", metadata_row.get("is_family", 0.0)))
+    frame["is_franchise"] = float(payload.get("is_franchise", metadata_row.get("is_franchise", 0.0)))
+    frame["runtime_minutes"] = float(payload.get("runtime_minutes", metadata_row.get("runtime_minutes", 0.0)))
+    frame["sequel_number"] = float(payload.get("sequel_number", metadata_row.get("sequel_number", 0.0)))
+    frame["genre_primary"] = payload.get("genre_primary", metadata_row.get("genre_primary", "UNKNOWN")) or "UNKNOWN"
+    frame["genre_secondary"] = payload.get("genre_secondary", metadata_row.get("genre_secondary", "UNKNOWN")) or "UNKNOWN"
+    frame["mpaa_rating"] = payload.get("mpaa_rating", metadata_row.get("mpaa_rating", "UNKNOWN")) or "UNKNOWN"
 
     def normalize_row(row: pd.Series) -> pd.Series:
         is_aggregate = "-" in str(row["date"]) or str(row["dow"]).strip().isdigit()
@@ -893,10 +1292,29 @@ def predict_from_payload(payload: dict[str, Any], artifact_dir: Path = LATEST_AR
     current_cumulative = float(feature_row["current_cumulative_domestic"])
     predicted_final = max(current_cumulative, current_cumulative * math.exp(predicted_log_multiplier))
     predicted_remaining = max(predicted_final - current_cumulative, 0.0)
+    comp_weighted_multiplier, comp_low_multiplier, comp_high_multiplier, similar_movies = find_similar_movie_comps(
+        feature_row,
+        load_comp_reference_frame(),
+        canonical_movie_url(payload.get("movie_url", "")),
+    )
+    comp_forecast_final = None
+    comp_low_forecast_final = None
+    comp_high_forecast_final = None
+    if comp_weighted_multiplier is not None:
+        comp_forecast_final = max(current_cumulative, current_cumulative * comp_weighted_multiplier)
+    if comp_low_multiplier is not None:
+        comp_low_forecast_final = max(current_cumulative, current_cumulative * comp_low_multiplier)
+    if comp_high_multiplier is not None:
+        comp_high_forecast_final = max(current_cumulative, current_cumulative * comp_high_multiplier)
     return ForecastResult(
         predicted_final_domestic=predicted_final,
         predicted_remaining_gross=predicted_remaining,
         current_cumulative_domestic=current_cumulative,
         observed_day=int(feature_row["observed_day"]),
         model_version=str(metadata["model_version"]),
+        comp_forecast_final_domestic=comp_forecast_final,
+        comp_low_forecast_final_domestic=comp_low_forecast_final,
+        comp_high_forecast_final_domestic=comp_high_forecast_final,
+        comp_weighted_multiplier=comp_weighted_multiplier,
+        similar_movies=similar_movies,
     )

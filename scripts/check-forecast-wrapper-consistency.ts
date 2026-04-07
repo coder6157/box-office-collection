@@ -55,6 +55,27 @@ async function main() {
     toolResult.current_cumulative_domestic,
     pythonResult.current_cumulative_domestic,
   );
+  if (
+    toolResult.comp_forecast_final_domestic !== undefined &&
+    pythonResult.comp_forecast_final_domestic !== undefined
+  ) {
+    assertClose(
+      'comp_forecast_final_domestic',
+      toolResult.comp_forecast_final_domestic,
+      pythonResult.comp_forecast_final_domestic,
+    );
+  }
+  if (
+    toolResult.comp_weighted_multiplier !== undefined &&
+    pythonResult.comp_weighted_multiplier !== undefined
+  ) {
+    assertClose(
+      'comp_weighted_multiplier',
+      toolResult.comp_weighted_multiplier,
+      pythonResult.comp_weighted_multiplier,
+      0.0001,
+    );
+  }
 
   if (toolResult.observed_day !== pythonResult.observed_day) {
     throw new Error(`observed_day mismatch: ${toolResult.observed_day} vs ${pythonResult.observed_day}`);
@@ -63,6 +84,11 @@ async function main() {
   if (toolResult.model_version !== pythonResult.model_version) {
     throw new Error(`model_version mismatch: ${toolResult.model_version} vs ${pythonResult.model_version}`);
   }
+  if (toolResult.similar_movies.length !== pythonResult.similar_movies.length) {
+    throw new Error(
+      `similar_movies length mismatch: ${toolResult.similar_movies.length} vs ${pythonResult.similar_movies.length}`,
+    );
+  }
 
   console.log(
     JSON.stringify(
@@ -70,6 +96,7 @@ async function main() {
         ok: true,
         observed_day: toolResult.observed_day,
         model_version: toolResult.model_version,
+        similar_movie_count: toolResult.similar_movies.length,
       },
       null,
       2,

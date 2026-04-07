@@ -36,6 +36,29 @@ export const forecastOutputSchema = z.object({
   current_cumulative_domestic: z.number(),
   observed_day: z.number().int(),
   model_version: z.string(),
+  comp_forecast_final_domestic: z.number().optional(),
+  comp_low_forecast_final_domestic: z.number().optional(),
+  comp_high_forecast_final_domestic: z.number().optional(),
+  comp_weighted_multiplier: z.number().optional(),
+  similar_movies: z
+    .array(
+      z.object({
+        movie_name: z.string(),
+        movie_url: z.string(),
+        observed_day: z.number().int(),
+        similarity_score: z.number(),
+        candidate_cumulative_domestic: z.number(),
+        candidate_final_domestic: z.number(),
+        candidate_multiplier: z.number(),
+        weight: z.number(),
+        corridor_bucket: z.string().optional(),
+        scale_band: z.string().optional(),
+        distributor_bucket: z.string().optional(),
+        theatre_band: z.string().optional(),
+        why_similar: z.array(z.string()).default([]),
+      }),
+    )
+    .default([]),
 });
 
 export type ForecastFinalDomesticInput = z.infer<typeof forecastInputSchema>;
